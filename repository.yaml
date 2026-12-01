@@ -1,0 +1,5 @@
+# A local add-on repository for Home Assistant OS / Supervised. Copy this whole ha-addon folder to the box
+# (/addons/br_agent, see docs/protectli-guide.md) or point the add-on store at a git repository holding it.
+name: Black Rock Monitoring
+url: https://github.com/Mr-Engnr/br-ha-addon
+maintainer: Black Rock Electric

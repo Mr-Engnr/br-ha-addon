@@ -1,0 +1,16 @@
+configuration:
+  server_url:
+    name: Server address
+    description: The monitoring server, https:// and the name only (for example https://portal.blackrockelectric.pro)
+  site_credential:
+    name: Site credential
+    description: The building's agent token from Black Rock Electric. One per building; it cannot be read back later.
+  ha_url:
+    name: Home Assistant address
+    description: Leave as http://supervisor/core on Home Assistant OS. Change only if the agent should listen to another Home Assistant.
+  ha_token:
+    name: Home Assistant token
+    description: Leave empty on Home Assistant OS. Only needed with a custom Home Assistant address (a long-lived access token).
+  allow_commands:
+    name: Allow open and close from the portal
+    description: Off by default. On lets a Black Rock admin open or close a valve or switch from the device page. Only the device chosen in the portal, only open, close, on or off, never by itself.

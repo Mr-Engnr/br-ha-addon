@@ -1,0 +1,30 @@
+# Home Assistant add-on: the Black Rock site agent. It listens to this Home Assistant's state changes and sends the
+# linked ones out to the monitoring server over HTTPS. It opens no port. Read-only unless allow_commands is on (0.3.3,
+# off by default): then a person with the right role can open or close a valve or switch from the portal, and the
+# agent fetches that command over the same outbound HTTPS and calls only open / close / on / off on that entity.
+name: Black Rock site agent
+version: "0.3.4"
+slug: br_agent
+description: Sends this building's sensor readings to Black Rock Monitoring (outbound HTTPS only, buffered when offline)
+url: https://github.com/Mr-Engnr/br-ha-addon
+arch: [amd64, aarch64]
+startup: services
+boot: auto
+init: false
+# The agent talks to Home Assistant through the Supervisor's proxy (http://supervisor/core) with the token the
+# Supervisor hands every add-on. No long-lived token to make, unless ha_url points somewhere else.
+homeassistant_api: true
+hassio_api: false
+host_network: false
+options:
+  server_url: ""
+  site_credential: ""
+  ha_url: http://supervisor/core
+  ha_token: ""
+  allow_commands: false
+schema:
+  server_url: url
+  site_credential: password
+  ha_url: url
+  ha_token: password?
+  allow_commands: bool
