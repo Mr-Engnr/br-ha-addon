@@ -9,6 +9,10 @@ asks the portal for commands over the same outbound HTTPS every few seconds, run
 services on switch, valve and cover entities, never a command whose 60 s are up, reads the new state back for up to
 30 s and reports it. It never starts anything by itself.
 
+0.3.5: a service call Home Assistant does not answer within 10 s is not given up at once: the hub keeps watching the entity
+for the whole 30 s read-back (a valve that moved is reported done), and if nothing happened it drops the stalled Home Assistant
+connection and connects again, and says "Try again". A ping every 60 s finds a connection that stopped answering.
+
 0.3.4: Identify. When a person presses Identify in the portal, the heartbeat (or the command poll) says how many seconds
 are left; the agent then sends every entity's state with Home Assistant's last_changed, then each change, every 2 s,
 until the window ends. Read only: states, never readings and never a service call.
@@ -27,7 +31,7 @@ import aiohttp
 from .buffer import Buffer
 from .logsafe import install as install_log_redaction
 
-VERSION = "0.3.4"
+VERSION = "0.3.5"
 log = logging.getLogger("agent")
 
 HA_URL = os.environ.get("HA_URL", "http://homeassistant.local:8123").rstrip("/")
@@ -48,7 +52,9 @@ ALLOW_COMMANDS = os.environ.get("ALLOW_COMMANDS", "false").strip().lower() == "t
 IDENTIFY_SEND_S = 2.0                 # 0.3.4: during Identify, changed states go out this often
 IDENTIFY_HEARTBEAT_S = 5.0            # 0.3.4: and the heartbeat comes this often (the window's end or extension)
 COMMAND_POLL_S = 3.0                  # the portal answers with its own poll_s (3 s with a controllable device, else 10 s)
-READBACK_S = 30.0                     # how long to wait for the entity to report its new state
+READBACK_S = 30.0                     # how long to wait for the entity to report its new state (from the call)
+HA_PING_S = 60.0                      # 0.3.5: ping Home Assistant this often while connected
+HA_PONG_S = 10.0                      # and drop the connection when the pong does not come within this
 CALL_TIMEOUT_S = 10.0                 # Home Assistant must answer the service call within this
 # The only services ever called, per entity domain, and the state each must lead to.
 SERVICES = {"switch": {"turn_on": "on", "turn_off": "off"},
@@ -121,6 +127,7 @@ class Agent:
         self.states: dict[str, str] = {}  # 0.3.3: the latest state of every HA entity (read back after a command)
         self.calls: dict[int, asyncio.Future] = {}   # 0.3.3: service calls waiting for Home Assistant's answer
         self.allow_commands, self.readback_s = allow_commands, readback_s
+        self.call_timeout_s = CALL_TIMEOUT_S             # 0.3.5: tests shorten it
         self.ha_version: str | None = None
         self.inventory_ids: set[int] = set()
         self._registry_refresh: asyncio.Task | None = None
@@ -407,15 +414,46 @@ class Agent:
                     for ev in ("entity_registry_updated", "device_registry_updated"):    # 0.3.2: sensors added later
                         await ws.send_json({"id": next(self.ids), "type": "subscribe_events", "event_type": ev})
 
-                    async for msg in ws:
-                        if msg.type != aiohttp.WSMsgType.TEXT:
-                            continue
-                        await self.handle(session, msg.json())
+                    pinger = asyncio.ensure_future(self.ha_ping_loop(ws))     # 0.3.5: find a stalled connection
+                    try:
+                        async for msg in ws:
+                            if msg.type != aiohttp.WSMsgType.TEXT:
+                                continue
+                            await self.handle(session, msg.json())
+                    finally:
+                        pinger.cancel()
             except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, KeyError) as e:
                 log.warning("HA connection lost: %s (retry in %ss)", e, backoff)
             self.ws = None
             await self.sleep(backoff)
             backoff = min(backoff * 2, 60)
+
+    async def ha_ping_loop(self, ws, every: float = HA_PING_S, wait: float = HA_PONG_S):
+        """0.3.5: Home Assistant's own ping, every minute. No pong in 10 s: the connection is stalled (the socket is open
+        but nothing answers), so close it and let ha_loop connect again."""
+        while not ws.closed:
+            await asyncio.sleep(every)
+            i = next(self.ids)
+            fut = asyncio.get_event_loop().create_future()
+            self.calls[i] = fut
+            try:
+                await ws.send_json({"id": i, "type": "ping"})
+                await asyncio.wait_for(fut, wait)
+            except (asyncio.TimeoutError, aiohttp.ClientError, RuntimeError, ConnectionError):
+                await self.reconnect_ha("Home Assistant did not answer a ping")
+                return
+            finally:
+                self.calls.pop(i, None)
+
+    async def reconnect_ha(self, why: str):
+        """0.3.5: close the Home Assistant connection; ha_loop connects again by itself (its usual backoff)."""
+        ws = self.ws
+        log.warning("%s: reconnecting to Home Assistant", why)
+        if ws is not None and not ws.closed:
+            try:
+                await ws.close()
+            except Exception:      # noqa: BLE001 (a broken socket may fail to close; it is dropped either way)
+                pass
 
     # ---------- 0.3.3: manual valve and switch control (asked for, never started here) ----------
     async def commands_once(self, session) -> float:
@@ -458,7 +496,7 @@ class Agent:
         await self.ws.send_json({"id": i, "type": "call_service", "domain": domain, "service": service,
                                  "target": {"entity_id": entity}})
         try:
-            return await asyncio.wait_for(fut, CALL_TIMEOUT_S)
+            return await asyncio.wait_for(fut, self.call_timeout_s)
         finally:
             self.calls.pop(i, None)
 
@@ -483,17 +521,28 @@ class Agent:
             return await report(False, "Home Assistant is not connected to the hub: not run")
         domain, _, svc = c["service"].partition(".")
         log.info("command %s: calling %s on %s (pressed in the portal)", cid, c["service"], entity)
+        end = time.monotonic() + self.readback_s          # 0.3.5: the whole watch counts from the call
+        answered = True
         try:
             ans = await self.call_service(domain, svc, entity)
         except asyncio.TimeoutError:
-            return await report(False, "Home Assistant did not answer the service call")
+            # 0.3.5: no answer in 10 s is not a failure yet: a slow Z-Wave device can still move. Keep watching.
+            answered, ans = False, {"success": True}
+            log.warning("command %s: Home Assistant did not answer the call in %.0f s; watching %s until %.0f s",
+                        cid, self.call_timeout_s, entity, self.readback_s)
         if not ans.get("success"):
             return await report(False, f"Home Assistant refused it: {(ans.get('error') or {}).get('message') or 'no reason given'}")
-        end = time.monotonic() + self.readback_s
         while self.states.get(entity) != expect and time.monotonic() < end:
             await asyncio.sleep(0.25)
         ok = self.states.get(entity) == expect
-        await report(ok, None if ok else f"it still reads {self.states.get(entity)} after {self.readback_s:.0f} s")
+        if ok:
+            return await report(True, None)
+        if not answered:
+            # it never answered and nothing moved: the connection to Home Assistant is stalled. Connect again.
+            await self.reconnect_ha(f"command {cid}: no answer and no change in {self.readback_s:.0f} s")
+            return await report(False, f"Home Assistant did not answer in {self.readback_s:.0f} s and the device did not move. "
+                                       "The hub has reconnected to Home Assistant. Try again.")
+        await report(False, f"it still reads {self.states.get(entity)} after {self.readback_s:.0f} s")
 
     async def clock_offset_warning_loop(self):
         """CLOCK_OFFSET_S fakes a wrong hub clock for tests; on a real site it would hide the truth."""

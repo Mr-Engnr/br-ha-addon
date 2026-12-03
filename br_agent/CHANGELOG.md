@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.5
+
+- Valve and switch commands: when Home Assistant does not answer the call within 10 seconds, the hub keeps watching
+  the device for the whole 30 seconds. A device that moves is reported done. If nothing happened, the hub drops the
+  stalled connection to Home Assistant, connects again, and the portal says "Try again".
+- The hub pings Home Assistant every minute and connects again when there is no answer within 10 seconds.
+
 ## 0.3.4
 
 - Identify (release-full-22): when a person presses Identify in the portal (Add device or Relink), the agent sends
