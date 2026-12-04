@@ -3,7 +3,7 @@
 # off by default): then a person with the right role can open or close a valve or switch from the portal, and the
 # agent fetches that command over the same outbound HTTPS and calls only open / close / on / off on that entity.
 name: Black Rock site agent
-version: "0.3.5"
+version: "0.3.6"
 slug: br_agent
 description: Sends this building's sensor readings to Black Rock Monitoring (outbound HTTPS only, buffered when offline)
 url: https://github.com/Mr-Engnr/br-ha-addon

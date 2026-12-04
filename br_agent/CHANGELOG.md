@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.6
+
+- Check-ins: every 5 minutes the hub tells the portal when Home Assistant last heard from each linked sensor, even when
+  its value did not change. A dry leak sensor or a closed valve now shows "Connected" instead of going grey after a few
+  hours, and a meter whose values stop changing shows "No new readings from Home Assistant". Read only: nothing is
+  stored as a reading and no service is called.
+
 ## 0.3.5
 
 - Valve and switch commands: when Home Assistant does not answer the call within 10 seconds, the hub keeps watching

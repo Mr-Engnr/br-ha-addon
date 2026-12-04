@@ -13,6 +13,12 @@ services on switch, valve and cover entities, never a command whose 60 s are up,
 for the whole 30 s read-back (a valve that moved is reported done), and if nothing happened it drops the stalled Home Assistant
 connection and connects again, and says "Try again". A ping every 60 s finds a connection that stopped answering.
 
+0.3.6: check-ins (BUG-293). A sensor that does not change (a dry leak sensor, a closed valve) sends no reading, so the
+portal could not tell "steady" from "gone". Every few minutes (CHECKIN_SECONDS, 300) the agent reads every state from
+Home Assistant and puts, for each linked entity, Home Assistant's last_reported (the integration gave a value, changed
+or not) and last_changed on the next heartbeat ("seen"). Read only: no reading is stored from it. A Home Assistant
+older than 2024.3 has no last_reported: last_updated is sent instead.
+
 0.3.4: Identify. When a person presses Identify in the portal, the heartbeat (or the command poll) says how many seconds
 are left; the agent then sends every entity's state with Home Assistant's last_changed, then each change, every 2 s,
 until the window ends. Read only: states, never readings and never a service call.
@@ -31,7 +37,7 @@ import aiohttp
 from .buffer import Buffer
 from .logsafe import install as install_log_redaction
 
-VERSION = "0.3.5"
+VERSION = "0.3.6"
 log = logging.getLogger("agent")
 
 HA_URL = os.environ.get("HA_URL", "http://homeassistant.local:8123").rstrip("/")
@@ -53,6 +59,7 @@ IDENTIFY_SEND_S = 2.0                 # 0.3.4: during Identify, changed states g
 IDENTIFY_HEARTBEAT_S = 5.0            # 0.3.4: and the heartbeat comes this often (the window's end or extension)
 COMMAND_POLL_S = 3.0                  # the portal answers with its own poll_s (3 s with a controllable device, else 10 s)
 READBACK_S = 30.0                     # how long to wait for the entity to report its new state (from the call)
+CHECKIN_S = float(os.environ.get("CHECKIN_SECONDS", "300"))   # 0.3.6: linked entities' last_reported this often
 HA_PING_S = 60.0                      # 0.3.5: ping Home Assistant this often while connected
 HA_PONG_S = 10.0                      # and drop the connection when the pong does not come within this
 CALL_TIMEOUT_S = 10.0                 # Home Assistant must answer the service call within this
@@ -150,6 +157,9 @@ class Agent:
         # 0.3.4 Identify: until when (monotonic) every entity's state goes to the portal, and what waits to go
         self.identify_until = 0.0
         self.identify_out: dict[str, dict] = {}
+        # 0.3.6 check-ins: the get_states asked for them, and the newest per entity waiting for the next heartbeat
+        self.checkin_ids: set[int] = set()
+        self.seen: dict[str, dict] = {}
 
     # ---------- portal side (outbound HTTPS) ----------
     async def post(self, session, path, payload):
@@ -179,11 +189,17 @@ class Agent:
         """One heartbeat with the hub's clock and the batches dropped since the last one. Returns the wait before the next."""
         hub_time = datetime.now(timezone.utc) + timedelta(seconds=CLOCK_OFFSET_S)
         dropped = self.dropped_since
-        kind, res = await self.post(session, "/api/agent/v1/heartbeat",
-                                    {"agent_version": VERSION, "hub_time": hub_time.isoformat(), "dropped_batches": dropped,
-                                     "ha_version": self.ha_version, "commands": self.allow_commands})
+        seen = dict(self.seen)                    # 0.3.6: check-ins gathered since the last heartbeat
+        payload = {"agent_version": VERSION, "hub_time": hub_time.isoformat(), "dropped_batches": dropped,
+                   "ha_version": self.ha_version, "commands": self.allow_commands}
+        if seen:
+            payload["seen"] = list(seen.values())
+        kind, res = await self.post(session, "/api/agent/v1/heartbeat", payload)
         if kind == "ok":
             self.dropped_since -= dropped         # reported; anything dropped meanwhile goes on the next one
+            for eid, row in seen.items():         # sent; a newer check-in that came meanwhile stays for the next one
+                if self.seen.get(eid) is row:
+                    del self.seen[eid]
             self.hb_backoff.reset()
             new = set(res["entities"])
             added = new - self.allow
@@ -310,6 +326,38 @@ class Agent:
                 "unit": state.get("attributes", {}).get("unit_of_measurement"),
             })
 
+    # ---------- 0.3.6: check-ins (a steady sensor is still there) ----------
+    def checkin(self, states: list[dict]) -> int:
+        """From a get_states answer: each linked entity's last_reported (else last_updated) and last_changed, kept for the
+        next heartbeat. Only linked and controlled entities; never a reading. Returns how many were kept."""
+        n = 0
+        for s in states:
+            eid = s.get("entity_id")
+            if eid not in self.allow and eid not in self.control:
+                continue
+            reported = s.get("last_reported") or s.get("last_updated") or s.get("last_changed")
+            if not reported:
+                continue
+            self.seen[eid] = {"entity_id": eid, "reported_at": reported, "changed_at": s.get("last_changed"),
+                              "state": None if s.get("state") is None else str(s["state"])[:64]}
+            n += 1
+        return n
+
+    async def request_checkin(self):
+        """Ask Home Assistant for every state; the answer becomes check-ins (see checkin)."""
+        if self.ws is not None and not self.ws.closed and (self.allow or self.control):
+            i = next(self.ids)
+            self.checkin_ids.add(i)
+            await self.ws.send_json({"id": i, "type": "get_states"})
+
+    async def checkin_loop(self):
+        while True:
+            await self.sleep(CHECKIN_S)
+            try:
+                await self.request_checkin()
+            except (aiohttp.ClientError, ConnectionError, RuntimeError) as e:
+                log.info("check-in not asked (%s): Home Assistant connection is being replaced", e)
+
     async def request_snapshot(self, inventory: bool = False):
         """All current states. With inventory, the answer is also sent to the portal as the HA inventory."""
         if self.ws is not None and not self.ws.closed:
@@ -377,6 +425,10 @@ class Agent:
             if data.get("success"):
                 self.entity_reg = {e["entity_id"]: e for e in data["result"]}
             await self.request_snapshot(inventory=True)   # the registries are in (HA answers in order): states next
+        elif mid in self.checkin_ids:              # 0.3.6: check-ins only, nothing offered as a reading
+            self.checkin_ids.discard(mid)
+            if data.get("success"):
+                self.checkin(data["result"])
         elif mid in self.snapshot_ids and data.get("success"):
             self.snapshot_ids.discard(mid)
             states = data["result"]
@@ -560,7 +612,7 @@ class Agent:
         async with aiohttp.ClientSession() as session:
             await asyncio.gather(self.heartbeat_loop(session), self.sender_loop(session),
                                  self.ha_loop(session), self.clock_offset_warning_loop(), self.command_loop(session),
-                                 self.identify_loop(session))
+                                 self.identify_loop(session), self.checkin_loop())
 
 
 def main():

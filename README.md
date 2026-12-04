@@ -1,6 +1,6 @@
 # Black Rock Monitoring: Home Assistant add-on
 
-The **Black Rock site agent** add-on (0.3.5) for Home Assistant OS. It sends the building's sensor readings to the
+The **Black Rock site agent** add-on (0.3.6) for Home Assistant OS. It sends the building's sensor readings to the
 Black Rock portal over an outbound HTTPS connection. It holds no keys: the portal address and the site credential are
 typed into the add-on's Configuration on the box.
 
